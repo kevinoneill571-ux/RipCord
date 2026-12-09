@@ -1,0 +1,143 @@
+// ============================================================
+//  RipCord - tape stop for audio tracks (gen~ codebox)
+//  Messages into gen~ inlet 1:
+//    engage 0|1   rate 0-6   uprate 0-6   spin 0|1
+//    curve -1..1  bpm <f>    wet 0-1      drive 0-1
+//  rate/uprate: 0=2 bar 1=1 bar 2=1/2 3=1/4 4=1/8 5=1/16 6=1/32
+// ============================================================
+
+Param engage(0, min=0, max=1);
+Param rate(1, min=0, max=6);      // stop length
+Param uprate(3, min=0, max=6);    // spin-up length (independent)
+Param spin(0, min=0, max=1);      // 1 = spin back up on release
+Param curve(0, min=-1, max=1);    // 0 = linear, - = gentle start, + = steep start
+Param bpm(120, min=20, max=999);
+Param wet(1, min=0, max=1);
+Param drive(0, min=0, max=1);
+
+Data tapeL(1048576);              // ~21 s at 48 kHz, ~10 s at 96 kHz
+Data tapeR(1048576);
+
+History wpos(0);                  // write head
+History rpos(0);                  // read head
+History mode(0);                  // 0 = live / releasing, 1 = stopping, 2 = spinning up
+History prog(1);                  // stop progress 0 -> 1
+History upProg(1);                // spin-up progress 0 -> 1
+History s0(0);                    // speed when the spin-up started
+History wasOn(0);
+History spdHold(1);               // last tape speed (frozen during the release fade)
+History xf(0);                    // 0 = live input, 1 = tape head
+History lpL(0); History lpR(0);   // tone filter
+History dcxL(0); History dcyL(0); // DC blockers
+History dcxR(0); History dcyR(0);
+History mixS(1); History drvS(0); // smoothed knobs
+
+tapeLen = dim(tapeL);
+maxLen = tapeLen * 0.5 - 4096;
+
+// smoothing (~5 ms)
+mixS = mixS + (wet - mixS) * 0.004;
+drvS = drvS + (drive - drvS) * 0.004;
+
+// record every incoming sample onto the "tape"
+poke(tapeL, in1, wpos);
+poke(tapeR, in2, wpos);
+
+isOn = engage > 0.5;
+
+// curve exponent: 0.25 .. 1 .. 4
+k = pow(4, curve);
+
+// PULL pressed: grab the tape where the write head is, or - if the tape is
+// still audible (spinning up / fading out) - keep it moving and decelerate
+// from its current speed, like a real transport would
+if (isOn && !wasOn) {
+	lag = wrap(wpos - rpos, 0, tapeLen);
+	if (xf > 0 && lag < tapeLen * 0.4) {
+		prog = 1 - pow(clamp(spdHold, 0, 1), 1 / k);
+	} else {
+		rpos = wpos;
+		prog = 0;
+	}
+	xf = 1;
+	mode = 1;
+}
+
+// PULL released: spin back up, or snap back to live
+if (!isOn && wasOn) {
+	if (spin > 0.5) {
+		mode = 2;
+		upProg = 0;
+		s0 = spdHold;
+		if (s0 < 0.06) {          // fully stopped: restart from fresh audio
+			rpos = wpos;
+			s0 = 0;
+		}
+		xf = 1;
+	} else {
+		mode = 0;
+	}
+}
+wasOn = isOn;
+
+// lengths in samples, from host tempo and the chosen divisions (4/4)
+spb = 60 / bpm * samplerate;
+stopLen = clamp(8 / pow(2, floor(rate)) * spb, 64, maxLen);
+upLen = clamp(8 / pow(2, floor(uprate)) * spb, 64, maxLen);
+
+speed = spdHold;
+if (mode == 1) {
+	prog = min(prog + 1 / stopLen, 1);
+	speed = pow(1 - prog, k);
+} else if (mode == 2) {
+	upProg = min(upProg + 1 / upLen, 1);
+	speed = s0 + (1 - s0) * (1 - pow(1 - upProg, k));
+	if (upProg >= 1) {
+		mode = 0;                 // up to speed: fade back to the live signal
+		speed = 1;
+	}
+}
+spdHold = speed;
+
+// tape output (cubic interpolation so the pitch glide stays smooth)
+tL = peek(tapeL, rpos, 0, interp="cubic", boundmode="wrap");
+tR = peek(tapeR, rpos, 0, interp="cubic", boundmode="wrap");
+rpos = wrap(rpos + speed, 0, tapeLen);
+
+// fade the slowest part so nothing clicks or sticks as DC
+endGain = clamp(speed / 0.06, 0, 1);
+endGain = endGain * endGain * (3 - 2 * endGain);
+tL = tL * endGain;
+tR = tR * endGain;
+
+// back to live: crossfade in ~15 ms
+xfStep = 1 / (0.015 * samplerate);
+xf = (mode == 0) ? max(xf - xfStep, 0) : 1;
+
+sigL = mix(in1, tL, xf);
+sigR = mix(in2, tR, xf);
+
+// tone: darken as the tape slows, plus a little tape roll-off with drive
+toneSpd = mix(1, speed, xf);
+cutoff = (250 + 19750 * sqrt(toneSpd)) * (1 - 0.45 * drvS);
+a = 1 - exp(-twopi * min(cutoff, samplerate * 0.45) / samplerate);
+lpL = lpL + (sigL - lpL) * a;
+lpR = lpR + (sigR - lpR) * a;
+
+// one-knob tape saturation: asymmetric tanh (even + odd harmonics)
+g = dbtoa(drvS * 24);
+bias = 0.15 * drvS;
+satL = (tanh(lpL * g + bias) - tanh(bias)) * dbtoa(-drvS * 15);
+satR = (tanh(lpR * g + bias) - tanh(bias)) * dbtoa(-drvS * 15);
+amt = min(drvS * 4, 1);
+wL = mix(lpL, satL, amt);
+wR = mix(lpR, satR, amt);
+
+// DC blocker (bias + slowed tape can leave offset)
+yL = wL - dcxL + 0.9995 * dcyL;  dcxL = wL;  dcyL = yL;
+yR = wR - dcxR + 0.9995 * dcyR;  dcxR = wR;  dcyR = yR;
+
+wpos = wrap(wpos + 1, 0, tapeLen);
+
+out1 = mix(in1, yL, mixS);
+out2 = mix(in2, yR, mixS);
